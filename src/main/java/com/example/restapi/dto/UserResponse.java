@@ -8,7 +8,7 @@ import java.time.LocalDateTime;
 
 /**
  * Data Transfer Object (DTO) representing a user response.
- * This class is used to transfer user data from the service layer to the API layer.
+ * This class is used to transfer user data from the service layer to the API layer. 
  * 
  * @author Spring Boot REST API
  * @version 1.0

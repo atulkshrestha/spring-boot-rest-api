@@ -1,0 +1,252 @@
+name: Advanced PR Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  advanced-review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+      
+      - name: Install dependencies
+        run: mvn dependency:resolve -q
+      
+      - name: Run tests with coverage
+        run: |
+          mvn clean test jacoco:report || true
+        continue-on-error: true
+      
+      - name: Code Quality Analysis
+        id: quality
+        run: |
+          echo "Running code quality analysis..."
+          
+          # Create analysis report
+          cat > review-report.md << 'EOF'
+          # Code Review Report
+          
+          ## Test Results
+          EOF
+          
+          if [ -d target/surefire-reports ]; then
+            echo "### Test Summary" >> review-report.md
+            TEST_COUNT=$(find target/surefire-reports -name "*.xml" | wc -l)
+            echo "- Total test suites: $TEST_COUNT" >> review-report.md
+            
+            FAILURES=$(grep -r "failures=\"[1-9]" target/surefire-reports/*.xml 2>/dev/null | wc -l || echo "0")
+            ERRORS=$(grep -r "errors=\"[1-9]" target/surefire-reports/*.xml 2>/dev/null | wc -l || echo "0")
+            
+            if [ "$FAILURES" -gt 0 ] || [ "$ERRORS" -gt 0 ]; then
+              echo "❌ **Test Failures**: $FAILURES failures, $ERRORS errors" >> review-report.md
+            else
+              echo "✅ **All tests passed**" >> review-report.md
+            fi
+          fi
+          
+          echo "" >> review-report.md
+          echo "## Code Analysis" >> review-report.md
+          echo "" >> review-report.md
+          
+          # Check code complexity
+          echo "### Code Complexity" >> review-report.md
+          JAVA_FILES=$(find src/main/java -name "*.java" | wc -l)
+          echo "- Java source files: $JAVA_FILES" >> review-report.md
+          
+          # Check for common code smells
+          echo "" >> review-report.md
+          echo "### Code Smells Detected" >> review-report.md
+          
+          if grep -r "System.out.println" src/main/java 2>/dev/null; then
+            echo "- ⚠️ Found System.out.println usage (use logger instead)" >> review-report.md
+          fi
+          
+          if grep -r "catch.*Exception" src/main/java 2>/dev/null; then
+            echo "- ⚠️ Found generic Exception catching (use specific exceptions)" >> review-report.md
+          fi
+          
+          if grep -r "TODO\|FIXME" src/main/java 2>/dev/null; then
+            echo "- ⚠️ Found TODO/FIXME comments" >> review-report.md
+          fi
+          
+          cat review-report.md
+      
+      - name: Post Detailed Review
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const { execSync } = require('child_process');
+            
+            const prNumber = context.payload.pull_request.number;
+            const repo = context.repo;
+            
+            // Get changed files
+            const { data: files } = await github.rest.pulls.listFiles({
+              owner: repo.owner,
+              repo: repo.repo,
+              pull_number: prNumber
+            });
+            
+            const reviewComments = [];
+            const reviewSuggestions = [];
+            
+            // Analyze each changed file
+            for (const file of files) {
+              if (!file.filename.endsWith('.java') || file.status === 'removed') {
+                continue;
+              }
+              
+              const analysis = {
+                file: file.filename,
+                additions: file.additions,
+                deletions: file.deletions,
+                changes: file.changes,
+                issues: []
+              };
+              
+              // Large file warning
+              if (file.changes > 300) {
+                analysis.issues.push({
+                  type: 'warning',
+                  message: 'This file has significant changes (>300 lines). Consider breaking it into smaller, more focused classes.',
+                  line: 1
+                });
+              }
+              
+              // Analyze patch for code quality
+              if (file.patch) {
+                const lines = file.patch.split('\n');
+                let currentLine = 0;
+                
+                for (let i = 0; i < lines.length; i++) {
+                  const line = lines[i];
+                  
+                  // Track line numbers
+                  if (line.startsWith('@@')) {
+                    const match = line.match(/\+(\d+)/);
+                    if (match) {
+                      currentLine = parseInt(match[1]);
+                    }
+                  }
+                  
+                  // Check for issues in added lines
+                  if (line.startsWith('+') && !line.startsWith('+++')) {
+                    const code = line.substring(1);
+                    
+                    // Check for hardcoded strings
+                    if (code.match(/"[^"]{20,}"/) && !code.includes('@')) {
+                      analysis.issues.push({
+                        type: 'suggestion',
+                        message: 'Consider extracting this long string into a constant or resource file.',
+                        line: currentLine
+                      });
+                    }
+                    
+                    // Check for nested if statements
+                    if (code.trim().startsWith('if') && code.match(/if.*\{.*if/)) {
+                      analysis.issues.push({
+                        type: 'suggestion',
+                        message: 'Deeply nested conditionals can be hard to read. Consider using early returns or guard clauses.',
+                        line: currentLine
+                      });
+                    }
+                    
+                    // Check for missing null checks
+                    if (code.includes('.get') && !code.includes('Optional') && !code.includes('null')) {
+                      analysis.issues.push({
+                        type: 'suggestion',
+                        message: 'Consider using Optional or adding null checks to prevent NullPointerException.',
+                        line: currentLine
+                      });
+                    }
+                    
+                    currentLine++;
+                  }
+                }
+              }
+              
+              // Add comments for this file
+              if (analysis.issues.length > 0) {
+                for (const issue of analysis.issues.slice(0, 5)) { // Limit to 5 per file
+                  reviewComments.push({
+                    path: file.filename,
+                    line: issue.line,
+                    body: `**${issue.type === 'warning' ? '⚠️ Warning' : '💡 Suggestion'}**: ${issue.message}`
+                  });
+                }
+              }
+              
+              // Add to summary
+              if (analysis.issues.length > 0 || file.changes > 100) {
+                reviewSuggestions.push({
+                  file: file.filename,
+                  changes: file.changes,
+                  issues: analysis.issues.length
+                });
+              }
+            }
+            
+            // Create review body
+            let reviewBody = `## 🤖 Automated Code Review\n\n`;
+            reviewBody += `### Summary\n`;
+            reviewBody += `- **Files Changed**: ${files.length}\n`;
+            reviewBody += `- **Total Changes**: ${files.reduce((sum, f) => sum + f.changes, 0)} lines\n`;
+            reviewBody += `- **Issues Found**: ${reviewComments.length}\n\n`;
+            
+            if (reviewSuggestions.length > 0) {
+              reviewBody += `### Files Requiring Attention\n\n`;
+              for (const suggestion of reviewSuggestions) {
+                reviewBody += `- \`${suggestion.file}\`: ${suggestion.changes} changes, ${suggestion.issues} issue(s)\n`;
+              }
+              reviewBody += `\n`;
+            }
+            
+            reviewBody += `### Review Details\n\n`;
+            reviewBody += `Please review the inline comments below for specific suggestions and improvements.\n\n`;
+            reviewBody += `---\n*This is an automated review. Please address the comments and request a re-review if needed.*`;
+            
+            // Post the review
+            if (reviewComments.length > 0) {
+              await github.rest.pulls.createReview({
+                owner: repo.owner,
+                repo: repo.repo,
+                pull_number: prNumber,
+                event: 'COMMENT',
+                body: reviewBody,
+                comments: reviewComments.slice(0, 30) // GitHub API limit
+              });
+            } else {
+              await github.rest.pulls.createReview({
+                owner: repo.owner,
+                repo: repo.repo,
+                pull_number: prNumber,
+                event: 'COMMENT',
+                body: `## ✅ Code Review Complete\n\n` +
+                      `Great work! I've reviewed ${files.length} file(s) and found no obvious issues.\n\n` +
+                      `**Summary**:\n` +
+                      `- ✅ Code structure looks good\n` +
+                      `- ✅ No code smells detected\n` +
+                      `- ✅ Changes are reasonable in size\n\n` +
+                      `*This is an automated review. A human reviewer should still review this PR.*`
+              });
+            }
+

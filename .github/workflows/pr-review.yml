@@ -1,0 +1,213 @@
+name: PR Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  code-review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+      
+      - name: Run tests
+        run: mvn clean test
+        continue-on-error: true
+      
+      - name: Run code quality checks
+        run: |
+          mvn clean compile
+          mvn checkstyle:check || true
+          mvn spotbugs:check || true
+        continue-on-error: true
+      
+      - name: Generate code analysis report
+        id: analysis
+        run: |
+          echo "## Code Review Analysis" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          # Check for test failures
+          if [ -f target/surefire-reports/*.txt ]; then
+            TEST_FAILURES=$(grep -r "FAILURE\|ERROR" target/surefire-reports/*.txt | wc -l || echo "0")
+            if [ "$TEST_FAILURES" -gt 0 ]; then
+              echo "❌ **Test Failures Detected**: $TEST_FAILURES test(s) failed" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "✅ **Tests**: All tests passed" >> $GITHUB_STEP_SUMMARY
+            fi
+          fi
+          
+          # Check for compilation errors
+          if [ -f target/classes ]; then
+            echo "✅ **Compilation**: Successful" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ **Compilation**: Failed" >> $GITHUB_STEP_SUMMARY
+          fi
+      
+      - name: Post PR Review Comments
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            
+            // Get PR details
+            const prNumber = context.payload.pull_request.number;
+            const repo = context.repo;
+            
+            // Review comments to post
+            const comments = [];
+            
+            // Check for test failures
+            const surefireReports = 'target/surefire-reports';
+            if (fs.existsSync(surefireReports)) {
+              const files = fs.readdirSync(surefireReports);
+              const testFiles = files.filter(f => f.endsWith('.txt'));
+              
+              for (const file of testFiles) {
+                const content = fs.readFileSync(path.join(surefireReports, file), 'utf8');
+                if (content.includes('FAILURE') || content.includes('ERROR')) {
+                  const testName = file.replace('.txt', '');
+                  comments.push({
+                    body: `## ⚠️ Test Failure Detected\n\n` +
+                          `**Test**: ${testName}\n\n` +
+                          `The test suite has failures. Please review the test results and fix any issues.\n\n` +
+                          `\`\`\`\n${content.substring(0, 500)}\n\`\`\``,
+                    path: 'src/test/java',
+                    line: 1
+                  });
+                }
+              }
+            }
+            
+            // Check for compilation issues
+            if (!fs.existsSync('target/classes')) {
+              comments.push({
+                body: `## ❌ Compilation Error\n\n` +
+                      `The code failed to compile. Please check for syntax errors, missing dependencies, or configuration issues.`,
+                path: 'pom.xml',
+                line: 1
+              });
+            }
+            
+            // Analyze code changes
+            const { data: files } = await github.rest.pulls.listFiles({
+              owner: repo.owner,
+              repo: repo.repo,
+              pull_number: prNumber
+            });
+            
+            // Review Java files
+            for (const file of files) {
+              if (file.filename.endsWith('.java') && file.status !== 'removed') {
+                const suggestions = [];
+                
+                // Check for common issues
+                if (file.patch) {
+                  // Check for missing JavaDoc
+                  if (!file.patch.includes('/**') && file.filename.includes('src/main/java')) {
+                    suggestions.push('Consider adding JavaDoc comments for public classes and methods.');
+                  }
+                  
+                  // Check for TODO/FIXME
+                  if (file.patch.includes('TODO') || file.patch.includes('FIXME')) {
+                    suggestions.push('⚠️ This code contains TODO or FIXME comments. Consider addressing them before merging.');
+                  }
+                  
+                  // Check for System.out.println
+                  if (file.patch.includes('System.out.println')) {
+                    suggestions.push('⚠️ Consider using a proper logging framework (SLF4J/Logback) instead of System.out.println.');
+                  }
+                  
+                  // Check for exception handling
+                  if (file.patch.includes('catch') && file.patch.includes('Exception e)')) {
+                    suggestions.push('💡 Consider catching specific exceptions instead of generic Exception for better error handling.');
+                  }
+                  
+                  // Check for null checks
+                  if (file.patch.includes('== null') || file.patch.includes('!= null')) {
+                    suggestions.push('💡 Consider using Optional or validation annotations for null safety.');
+                  }
+                  
+                  // Check for magic numbers
+                  if (/\b\d{2,}\b/.test(file.patch)) {
+                    suggestions.push('💡 Consider extracting magic numbers into named constants for better readability.');
+                  }
+                }
+                
+                if (suggestions.length > 0) {
+                  const body = `## 📝 Code Review Suggestions for \`${file.filename}\`\n\n` +
+                               suggestions.map(s => `- ${s}`).join('\n') +
+                               `\n\n---\n*Automated review by GitHub Actions*`;
+                  
+                  // Try to find a good line to comment on
+                  let line = 1;
+                  if (file.patch) {
+                    const lines = file.patch.split('\n');
+                    for (let i = 0; i < lines.length; i++) {
+                      if (lines[i].startsWith('+') && !lines[i].startsWith('+++')) {
+                        line = parseInt(lines[i].substring(1).split(':')[0]) || 1;
+                        break;
+                      }
+                    }
+                  }
+                  
+                  comments.push({
+                    body: body,
+                    path: file.filename,
+                    line: line
+                  });
+                }
+              }
+            }
+            
+            // Post review with comments
+            if (comments.length > 0) {
+              // Create a review
+              const reviewBody = `## 🤖 Automated Code Review\n\n` +
+                                `I've reviewed ${files.length} file(s) in this PR and found ${comments.length} suggestion(s).\n\n` +
+                                `### Summary:\n` +
+                                `- ✅ Code structure looks good\n` +
+                                `- 📝 Please review the suggestions below\n\n` +
+                                `*This is an automated review. Please address the comments and request a re-review if needed.*`;
+              
+              await github.rest.pulls.createReview({
+                owner: repo.owner,
+                repo: repo.repo,
+                pull_number: prNumber,
+                event: 'COMMENT',
+                body: reviewBody,
+                comments: comments.slice(0, 30) // GitHub API limit
+              });
+            } else {
+              // All good!
+              await github.rest.pulls.createReview({
+                owner: repo.owner,
+                repo: repo.repo,
+                pull_number: prNumber,
+                event: 'APPROVE',
+                body: `## ✅ Automated Code Review\n\n` +
+                      `Great job! The code looks good:\n` +
+                      `- ✅ All tests passing\n` +
+                      `- ✅ Code compiles successfully\n` +
+                      `- ✅ No obvious issues detected\n\n` +
+                      `*This is an automated review. A human reviewer should still review this PR.*`
+              });
+            }
+

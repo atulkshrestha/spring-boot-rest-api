@@ -11,6 +11,7 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 public class UserResponse {
     private Long id;
+    private double Age;
     private String name;
     private String email;
     private LocalDateTime createdAt;
